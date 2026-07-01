@@ -1,0 +1,133 @@
+diff --git a/vllm/model_executor/layers/mhc.py b/vllm/model_executor/layers/mhc.py
+index 22193a12b..a21cc1d11 100644
+--- a/vllm/model_executor/layers/mhc.py
++++ b/vllm/model_executor/layers/mhc.py
+@@ -11,6 +11,9 @@ from vllm.utils.import_utils import has_tilelang
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
++
++USE_MHC_TORCH_FALLBACK = current_platform.is_rocm() or not current_platform.is_cuda_alike()
++
+ # tilelang is only available on CUDA platforms
+ if TYPE_CHECKING or current_platform.is_cuda_alike():
+     if not has_tilelang():
+@@ -21,7 +24,23 @@ if TYPE_CHECKING or current_platform.is_cuda_alike():
+     import tilelang
+     import tilelang.language as T
+ else:
+-    tilelang = None  # type: ignore[assignment]
++    class _DummyPassConfigKey:
++        TL_DISABLE_WARP_SPECIALIZED = "TL_DISABLE_WARP_SPECIALIZED"
++        TL_DISABLE_TMA_LOWER = "TL_DISABLE_TMA_LOWER"
++        TL_PTXAS_REGISTER_USAGE_LEVEL = "TL_PTXAS_REGISTER_USAGE_LEVEL"
++
++    class _DummyTilelang:
++        PassConfigKey = _DummyPassConfigKey
++        JITKernel = object
++
++        @staticmethod
++        def jit(*args, **kwargs):
++            def decorator(fn):
++                return fn
++
++            return decorator
++
++    tilelang = _DummyTilelang()  # type: ignore[assignment]
+     T = None  # type: ignore[assignment]
+ 
+ 
+@@ -234,7 +253,7 @@ def mhc_pre(
+     num_tokens = residual_flat.shape[0]
+     fn_flat = fn
+ 
+-    if current_platform.is_rocm():
++    if USE_MHC_TORCH_FALLBACK:
+         x = residual_flat.view(num_tokens, hc_mult * hidden_size).to(torch.float32)
+         mixes = torch.matmul(x, fn_flat.t())
+         sqrsum = x.square().sum(dim=-1, keepdim=True)
+@@ -572,13 +591,16 @@ def mhc_post(
+     post_layer_mix: torch.Tensor,
+     comb_res_mix: torch.Tensor,
+ ) -> torch.Tensor:
+-    if current_platform.is_rocm():
++    if USE_MHC_TORCH_FALLBACK:
++        post_layer_mix_f32 = post_layer_mix.to(torch.float32)
++        if post_layer_mix_f32.ndim == x.ndim:
++            post_layer_mix_f32 = post_layer_mix_f32.unsqueeze(-1)
+         mixed_residual = torch.einsum(
+             "...ij,...ih->...jh",
+             comb_res_mix.to(torch.float32),
+             residual.to(torch.float32),
+         )
+-        post_term = post_layer_mix.to(torch.float32) * x.unsqueeze(-2).to(torch.float32)
++        post_term = post_layer_mix_f32 * x.unsqueeze(-2).to(torch.float32)
+         return (mixed_residual + post_term).to(residual.dtype)
+     out = torch.empty_like(residual)
+     mhc_post_tilelang(
+@@ -653,6 +675,22 @@ def mhc_fused_post_pre(
+     post_layer_mix_flat = post_layer_mix.view(num_tokens, hc_mult)
+     comb_res_mix_flat = comb_res_mix.view(num_tokens, hc_mult, hc_mult)
+ 
++    if USE_MHC_TORCH_FALLBACK:
++        residual_cur = mhc_post(x, residual, post_layer_mix, comb_res_mix)
++        post_mix_cur, comb_mix_cur, layer_input_cur = mhc_pre(
++            residual_cur,
++            fn,
++            hc_scale,
++            hc_base,
++            rms_eps,
++            hc_pre_eps,
++            hc_sinkhorn_eps,
++            hc_post_mult_value,
++            sinkhorn_repeat,
++            n_splits,
++        )
++        return residual_cur, post_mix_cur, comb_mix_cur, layer_input_cur
++
+     fma_token_threshold = 16
+     if num_tokens <= fma_token_threshold:
+         # TODO(gnovack): investigate autotuning these heuristics
+@@ -992,7 +1030,7 @@ def _hc_head_fused_kernel(
+     """Fill pre-allocated `out` (T, H) in-place with the hc_head result."""
+     if hs_flat.shape[0] == 0:
+         return
+-    if current_platform.is_rocm():
++    if USE_MHC_TORCH_FALLBACK:
+         # tilelang ships only the CUDA codegen in upstream wheels, so the HIP
+         # FFI target (`target.build.tilelang_hip`) is missing and the JIT call
+         # would raise `ValueError: Cannot find global function ...`. Use a
+diff --git a/vllm/v1/spec_decode/llm_base_proposer.py b/vllm/v1/spec_decode/llm_base_proposer.py
+index cc113025c..f2c03eac4 100644
+--- a/vllm/v1/spec_decode/llm_base_proposer.py
++++ b/vllm/v1/spec_decode/llm_base_proposer.py
+@@ -1473,17 +1473,19 @@ class SpecDecodeBaseProposer:
+         for id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
+             for layer_name in kv_cache_group.layer_names:
+                 kv_cache_groups[layer_name] = id
+-        assert (
+-            len(
+-                set(
+-                    [
+-                        kv_cache_groups[layer_name]
+-                        for layer_name in self._draft_attn_layer_names
+-                    ]
+-                )
++        draft_group_ids = {
++            kv_cache_groups[layer_name]
++            for layer_name in self._draft_attn_layer_names
++        }
++        if len(draft_group_ids) != 1:
++            logger.error(
++                "Draft attn layers span multiple kv cache groups: layers=%s groups=%s",
++                sorted(self._draft_attn_layer_names),
++                {name: kv_cache_groups[name] for name in sorted(self._draft_attn_layer_names)},
+             )
+-            == 1
+-        ), "All drafting layers should belong to the same kv cache group"
++        assert len(draft_group_ids) == 1, (
++            "All drafting layers should belong to the same kv cache group"
++        )
+ 
+     def initialize_attn_backend(
+         self,

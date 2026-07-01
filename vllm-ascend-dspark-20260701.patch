@@ -1,0 +1,313 @@
+diff --git a/vllm_ascend/models/deepseek_v4_dspark.py b/vllm_ascend/models/deepseek_v4_dspark.py
+index e5222bbb..1afd6a95 100644
+--- a/vllm_ascend/models/deepseek_v4_dspark.py
++++ b/vllm_ascend/models/deepseek_v4_dspark.py
+@@ -17,7 +17,7 @@ Key design decisions (all from upstream PR #46995):
+   Markov + Confidence heads.
+ * ``mtp.{i}.*`` checkpoint keys are split: head-stack params (norm / hc_head /
+   markov / confidence / main_proj / main_norm) land at ``model.*``; everything
+-  else routes to ``model.layers.{i}.*``.
++  else routes to ``model.layers.{num_hidden_layers + i}.*``.
+ * Non-causal sliding-window attention is achieved at the speculator side via
+   a non-causal sparse attention extension (or dense fallback). This model
+   class itself only owns the forward; the attention backend is selected by
+@@ -285,6 +285,20 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+     def compute_confidence(self, head_hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
+         return self.model.confidence_head(head_hidden, markov_embed)
+ 
++    def get_draft_kv_cache_layer_names(self) -> list[str]:
++        return [layer.self_attn.dsa_attn.swa_cache_layer.prefix for layer in self.model.layers]
++
++    def precompute_and_store_context_kv(
++        self,
++        context_states: torch.Tensor,
++        context_positions: torch.Tensor,
++        context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
++    ) -> None:
++        # DeepSeek-V4 DSpark still lacks the upstream fused context-KV precompute path
++        # in this Ascend backport. Keep startup/profile and draft execution on a
++        # stable no-op path until the full cache-write implementation is ported.
++        return None
++
+     # --- Weight loading (port of PR #46995 dspark.py L337-484) -----------
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -308,8 +322,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+         stacked_params_mapping = [
+             ("gate_up_proj", "w1", 0),
+             ("gate_up_proj", "w3", 1),
+-            ("attn.fused_wqa_wkv", "attn.wq_a", 0),
+-            ("attn.fused_wqa_wkv", "attn.wkv", 1),
++            ("self_attn.fused_wqa_wkv", "self_attn.wq_a", 0),
++            ("self_attn.fused_wqa_wkv", "self_attn.wkv", 1),
+         ]
+ 
+         params_dict = dict(self.named_parameters())
+@@ -326,6 +340,15 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+                 continue
+             name = mapped
+ 
++            if "attn" in name and "self_attn" not in name:
++                name = name.replace(".attn.", ".self_attn.")
++            if ".ffn." in name:
++                name = name.replace(".ffn.", ".mlp.")
++            if ".ffn_norm." in name:
++                name = name.replace(".ffn_norm.", ".post_attention_layernorm.")
++            if ".attn_norm." in name:
++                name = name.replace(".attn_norm.", ".input_layernorm.")
++
+             if name.endswith(".scale"):
+                 suffix = expert_scale_suffix if _EXPERT_SCALE_RE.search(name) else ".weight_scale_inv"
+                 name = name.removesuffix(".scale") + suffix
+@@ -372,13 +395,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+                 # attention sinks (sharded by head).
+                 if "attn_sink" in name and name in params_dict:
+                     narrow = loaded_weight[head_start:head_end]
+-                    params_dict[name][: narrow.shape[0]].copy_(narrow)
++                    params_dict[name].data[: narrow.shape[0]].copy_(narrow)
+                     loaded.add(name)
+                     continue
+                 if ".shared_experts.w2" in name:
+                     name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
+-                if name.endswith(".ffn.gate.bias"):
+-                    name = name.replace(".ffn.gate.bias", ".ffn.gate.e_score_correction_bias")
++                if name.endswith(".mlp.gate.bias"):
++                    name = name.replace(".mlp.gate.bias", ".mlp.gate.e_score_correction_bias")
+                 if name not in params_dict:
+                     continue
+                 param = params_dict[name]
+@@ -389,13 +412,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+         logger.info_once("DSpark draft model loaded: %d params", len(loaded))
+         return loaded
+ 
+-    @staticmethod
+-    def _remap_dspark_name(name: str) -> str | None:
++    def _remap_dspark_name(self, name: str) -> str | None:
+         """``mtp.<i>.<rest>`` → this model's parameter path.
+ 
+         Returns None for non-mtp weights (owned by the target model). Head
+         stack params live at ``model.<rest>``; everything else is per-stage
+-        at ``model.layers.<i>.<rest>``.
++        at ``model.layers.{i}.<rest>``.
+         """
+         m = re.match(r"mtp\.(\d+)\.(.*)", name)
+         if m is None:
+diff --git a/vllm_ascend/quantization/modelslim_config.py b/vllm_ascend/quantization/modelslim_config.py
+index 962c5c3d..ed998e97 100644
+--- a/vllm_ascend/quantization/modelslim_config.py
++++ b/vllm_ascend/quantization/modelslim_config.py
+@@ -410,6 +410,7 @@ class AscendModelSlimConfig(QuantizationConfig):
+     def __init__(self, quant_config: dict[str, Any] | None = None):
+         super().__init__()
+         self.quant_description = quant_config if quant_config is not None else {}
++        self.dspark_layer_offset = 0
+         self._apply_extra_quant_adaptations()
+         self.model_type: str | None = None
+         self.hf_to_vllm_mapper: WeightsMapper | None = None
+@@ -697,6 +698,7 @@ class AscendModelSlimConfig(QuantizationConfig):
+         if config_path is not None:
+             with open(config_path) as f:
+                 self.quant_description = json.load(f)
++            self.dspark_layer_offset = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+             self._apply_extra_quant_adaptations()
+             self._add_kvcache_quant_metadata()
+             return
+@@ -765,6 +767,33 @@ class AscendModelSlimConfig(QuantizationConfig):
+         This handles known key transformations such as shared_head and
+         weight_packed mappings.
+         """
++        extra_quant_dict = {}
++        for name, value in self.quant_description.items():
++            match = re.match(r"mtp\.(\d+)\.(.*)", name)
++            if match is None:
++                continue
++            stage = int(match.group(1))
++            rest = match.group(2)
++            layer_offset = getattr(self, "dspark_layer_offset", 0)
++            head_prefixes = (
++                "norm.",
++                "hc_head_fn",
++                "hc_head_base",
++                "hc_head_scale",
++                "markov_head.",
++                "confidence_head.",
++            )
++            if rest.startswith(("main_proj.", "main_norm.")) or rest.startswith(head_prefixes):
++                remapped_names = [f"model.{rest}"]
++            else:
++                remapped_names = []
++                if layer_offset:
++                    remapped_names.append(f"model.layers.{layer_offset + stage}.{rest}")
++                remapped_names.append(f"model.layers.{stage}.{rest}")
++            for remapped_name in remapped_names:
++                extra_quant_dict[remapped_name] = value
++        self.quant_description.update(extra_quant_dict)
++
+         if "hc_head_fn" in self.quant_description:
+             # TODO
+             extra_quant_dict = {}
+diff --git a/vllm_ascend/spec_decode/dspark/speculator.py b/vllm_ascend/spec_decode/dspark/speculator.py
+index 193c24c9..e69a6a33 100644
+--- a/vllm_ascend/spec_decode/dspark/speculator.py
++++ b/vllm_ascend/spec_decode/dspark/speculator.py
+@@ -23,8 +23,11 @@ are validated.
+ from typing import TYPE_CHECKING
+ 
+ import torch
+-from vllm.config import VllmConfig
++from vllm.config import VllmConfig, get_layers_from_vllm_config
+ from vllm.logger import logger
++from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
++from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
++from vllm.v1.worker.utils import AttentionGroup
+ 
+ from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
+ from vllm_ascend.spec_decode.dspark.load import load_dspark_model
+@@ -81,6 +84,94 @@ class AscendDsparkSpeculator(AscendDflashProposer):
+         self._dspark_model = model
+         return model
+ 
++    def validate_same_kv_cache_group(self, kv_cache_config: KVCacheConfig) -> None:
++        """Allow DSpark draft SWA caches to span multiple KV cache groups."""
++        logger.warning_once(
++            "DSpark draft attention layers may span multiple KV cache groups; "
++            "skipping the base single-group assertion."
++        )
++
++    def initialize_attn_backend(
++        self,
++        kv_cache_config: KVCacheConfig,
++        kernel_block_sizes: list[int] | None = None,
++    ) -> None:
++        """Resolve DSpark draft SWA layers against their owning KV groups."""
++        all_attn_layers = get_layers_from_vllm_config(
++            self.vllm_config,
++            AttentionLayerBase,  # type: ignore[type-abstract]
++        )
++
++        layer_to_gid: dict[str, int] = {}
++        layer_to_spec = {}
++        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
++            group_spec = group.kv_cache_spec
++            for layer_name in group.layer_names:
++                layer_to_gid[layer_name] = gid
++                if isinstance(group_spec, UniformTypeKVCacheSpecs):
++                    if layer_name in group_spec.kv_cache_specs:
++                        layer_to_spec[layer_name] = group_spec.kv_cache_specs[layer_name]
++                    else:
++                        kv_target = getattr(
++                            all_attn_layers.get(layer_name),
++                            'kv_sharing_target_layer_name',
++                            None,
++                        )
++                        if kv_target and kv_target in group_spec.kv_cache_specs:
++                            layer_to_spec[layer_name] = group_spec.kv_cache_specs[kv_target]
++                        else:
++                            layer_to_spec[layer_name] = group_spec
++                else:
++                    layer_to_spec[layer_name] = group_spec
++
++        attention_groups = {}
++        for layer_name in self._draft_attn_layer_names:
++            if layer_name not in layer_to_spec:
++                logger.warning_once(
++                    'DSpark draft attention layer %s was not found in any KV cache group.',
++                    layer_name,
++                )
++                continue
++
++            attn_layer = all_attn_layers[layer_name]
++            attn_backend = attn_layer.get_attn_backend()
++            spec = layer_to_spec[layer_name]
++            gid = layer_to_gid[layer_name]
++            group_key = (attn_backend.full_cls_name(), spec)
++
++            if group_key not in attention_groups:
++                kernel_block_size = (
++                    kernel_block_sizes[gid]
++                    if kernel_block_sizes is not None and gid < len(kernel_block_sizes)
++                    else None
++                )
++                attn_group = AttentionGroup(
++                    backend=attn_backend,
++                    layer_names=[layer_name],
++                    kv_cache_spec=spec,
++                    kv_cache_group_id=gid,
++                )
++                attn_group.create_metadata_builders(
++                    self.vllm_config,
++                    self.device,
++                    kernel_block_size=kernel_block_size,
++                )
++                attention_groups[group_key] = attn_group
++            else:
++                attention_groups[group_key].layer_names.append(layer_name)
++
++        self.draft_attn_groups = list(attention_groups.values())
++        if self.draft_attn_groups:
++            self.kv_cache_gid = self.draft_attn_groups[0].kv_cache_group_id
++            self.block_size = (
++                self.draft_attn_groups[0]
++                .get_metadata_builder()
++                .kv_cache_spec.block_size
++            )
++        else:
++            self.kv_cache_gid = 0
++            self.block_size = kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
++
+     # --- Sample path (Markov-biased; replaces DFlash's parallel sample) ----
+ 
+     # --- Markov serial sample loop (port of vllm #46995 speculator.py L143) -
+diff --git a/vllm_ascend/spec_decode/llm_base_proposer.py b/vllm_ascend/spec_decode/llm_base_proposer.py
+index 5bcdf826..122434ab 100644
+--- a/vllm_ascend/spec_decode/llm_base_proposer.py
++++ b/vllm_ascend/spec_decode/llm_base_proposer.py
+@@ -255,11 +255,19 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
+             AttentionLayerBase,  # type: ignore[type-abstract]
+         )
+         all_indexer_layer_names = set(get_layers_from_vllm_config(self.vllm_config, DeepseekV32IndexerCache).keys())
++        explicit_draft_kv_layers = None
++        if hasattr(self.model, "get_draft_kv_cache_layer_names"):
++            explicit_draft_kv_layers = set(self.model.get_draft_kv_cache_layer_names())
++
++        draft_layer_names = explicit_draft_kv_layers
++        if draft_layer_names is None:
++            draft_layer_names = set(all_attn_layers.keys()) - target_attn_layer_names
++
+         # Filter to only layers that have KV cache specs.
+         self._draft_attn_layer_names = {
+             name
+-            for name in (set(all_attn_layers.keys()) - target_attn_layer_names)
+-            if all_attn_layers[name].get_kv_cache_spec(self.vllm_config) is not None
++            for name in draft_layer_names
++            if name in all_attn_layers and all_attn_layers[name].get_kv_cache_spec(self.vllm_config) is not None
+         } - all_indexer_layer_names
+ 
+         self.attn_layer_names = list(sorted(self._draft_attn_layer_names))
+@@ -979,7 +987,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
+         model_input_ids = self.input_ids[:num_input_tokens]
+         model_positions = self._get_positions(num_input_tokens)
+ 
+-        if self.method == "dflash":
++        if self.method in ("dflash", "dspark"):
+             model_kwargs = self.build_model_inputs_first_pass(num_input_tokens)
+         else:
+             model_kwargs = {
+@@ -1002,7 +1010,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
+         else:
+             last_hidden_states, hidden_states = ret_hidden_states
+ 
+-        if self.method != "dflash":
++        if self.method not in ("dflash", "dspark"):
+             last_hidden_states, model_positions, hidden_states = self.maybe_all_gather_and_unpad(
+                 last_hidden_states, model_positions, hidden_states
+             )
+@@ -1442,7 +1450,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
+             return total_num_output_tokens, token_indices_to_sample, new_cad, None
+ 
+     def model_returns_tuple(self) -> bool:
+-        return self.method not in ("mtp", "draft_model", "dflash")
++        return self.method not in ("mtp", "draft_model", "dflash", "dspark")
+ 
+     def attn_update_stack_num_spec_norm(
+         self,
